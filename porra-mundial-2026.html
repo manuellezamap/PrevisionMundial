@@ -208,35 +208,58 @@ const GROUPS = {
   L:[["Inglaterra",2042,"🏴"],["Croacia",1933,"🇭🇷"],["Panamá",1730,"🇵🇦"],["Ghana",1700,"🇬🇭"]]
 };
 const GKEYS = Object.keys(GROUPS);
-const HOME_BONUS = 65;   // ventaja de local para anfitriones (fase de grupos)
-const TOTAL_GOALS = 2.7; // goles esperados de media por partido
-const ELO_DIV = 700;     // pendiente Elo->resultado (atenuada: el fútbol de torneo es muy igualado)
-const FORM = 90;         // ruido de "forma del día" por equipo y partido (puntos Elo, desv. típica)
+const HOME_BONUS = 65;   // ventaja de local para anfitriones (fase de grupos), en pts Elo efectivos
+const ELO_DIV = 700;     // usado solo en la tanda de penaltis de eliminatoria
+const FORM = 90;         // ruido de "forma del día" por equipo y partido (pts Elo, desv. típica)
+// ===== Modelo Dixon-Coles: ataque (α) y defensa (β) POR EQUIPO, ajustados por MÁXIMA VEROSIMILITUD
+//       sobre 123 partidos reales (Poisson + corrección τ), con peso por recencia (vida media 8 meses)
+//       y regularización hacia el Elo. ρ estimado de los datos. Media ~2,6 gol/partido. =====
+const SS=250, Ka=0.34, Kd=0.46, MU=1.21, RHO=-0.2669;
+const TOTAL_GOALS="2,6";
+// α/β = residuos en escala log SOBRE el prior-Elo (sustituyen al antiguo "tilt", que acoplaba ataque y defensa).
+// ADJ_A>0 = más pólvora de la que indica su Elo · ADJ_D>0 = encaja más (defensa más permeable).
+// Solo los 23 mundialistas con >=3 partidos reales; el resto cae a su valor Elo puro (residuo 0).
+const ADJ_A={ "Alemania":0.1008, "Arabia Saudí":-0.1253, "Argentina":-0.0915, "Austria":-0.0262,
+  "Brasil":0.1706, "Bélgica":0.1365, "Colombia":0.0184, "Croacia":-0.061, "EE. UU.":0.083,
+  "Ecuador":-0.0976, "Escocia":0.0572, "España":-0.0132, "Francia":-0.0442, "Inglaterra":-0.0315,
+  "Japón":-0.0928, "Marruecos":-0.0692, "México":-0.1195, "Noruega":0.1389,
+  "Países Bajos":0.0113, "Portugal":0.0424, "Suiza":0.015, "Turquía":0.0912, "Uruguay":-0.0932};
+const ADJ_D={ "Alemania":0.0164, "Arabia Saudí":-0.0569, "Argentina":-0.0262, "Austria":-0.0844,
+  "Brasil":0.1248, "Bélgica":0.0077, "Colombia":0.0945, "Croacia":0.0452, "EE. UU.":0.114,
+  "Ecuador":-0.1038, "Escocia":0.0536, "España":-0.0062, "Francia":0.0143, "Inglaterra":-0.0418,
+  "Japón":-0.1842, "Marruecos":-0.1573, "México":0.0134, "Noruega":-0.0012,
+  "Países Bajos":-0.0246, "Portugal":0.0876, "Suiza":0.0079, "Turquía":0.085, "Uruguay":0.0222};
+const adjA=n=>ADJ_A[n]||0, adjD=n=>ADJ_D[n]||0;
 // posiciones de siembra estándar para 32 (el 1 y el 2 solo se cruzan en la final)
 const SEEDPOS=(function(){let p=[1,2];for(let r=1;r<5;r++){const L=p.length*2,o=[];for(const x of p){o.push(x);o.push(L+1-x);}p=o;}return p;})();
 function gauss(){let u=0,v=0;while(!u)u=Math.random();while(!v)v=Math.random();return Math.sqrt(-2*Math.log(u))*Math.cos(2*Math.PI*v);}
 
-/* ---------- núcleo probabilístico ---------- */
-function winExp(rA,rB){ return 1/(1+Math.pow(10,(rB-rA)/ELO_DIV)); }    // expectativa Elo
-function lambdas(rA,rB){ const w=winExp(rA,rB); return [TOTAL_GOALS*w, TOTAL_GOALS*(1-w)]; }
-function poiPMF(k,l){ // P(X=k) Poisson
-  let p=Math.exp(-l); for(let i=1;i<=k;i++) p*=l/i; return p;
+/* ---------- núcleo probabilístico (Dixon-Coles) ---------- */
+function winExp(rA,rB){ return 1/(1+Math.pow(10,(rB-rA)/ELO_DIV)); } // solo para penaltis
+function att(r,n){ return Math.exp(Ka*(r-1850)/SS + adjA(n)); }   // fuerza ofensiva (Elo + α ajustado)
+function def(r,n){ return Math.exp(-Kd*(r-1850)/SS + adjD(n)); }  // permeabilidad defensiva (Elo + β ajustado; menor=mejor)
+// goles esperados: λ_A = μ·ataque_A·defensa_B  → el total varía según el cruce
+function lambdas(rA,rB,nA,nB){ return [Math.max(0.05,MU*att(rA,nA)*def(rB,nB)), Math.max(0.05,MU*att(rB,nB)*def(rA,nA))]; }
+function poiPMF(k,l){ let p=Math.exp(-l); for(let i=1;i<=k;i++) p*=l/i; return p; }
+function poiSample(l){ const L=Math.exp(-l); let k=0,p=1; do{ k++; p*=Math.random(); }while(p>L); return k-1; }
+// Corrección Dixon-Coles: infla 0-0 y 1-1 (los empates bajos salen más de lo que predice Poisson)
+function tau(x,y,la,lb){ if(x===0&&y===0)return 1-la*lb*RHO; if(x===0&&y===1)return 1+la*RHO;
+  if(x===1&&y===0)return 1+lb*RHO; if(x===1&&y===1)return 1-RHO; return 1; }
+function dcGrid(la,lb){ // distribución conjunta de marcadores, ya normalizada
+  const pe=[]; let tot=0;
+  for(let a=0;a<=8;a++){pe[a]=[];for(let b=0;b<=8;b++){let p=tau(a,b,la,lb)*poiPMF(a,la)*poiPMF(b,lb); if(p<0)p=0; pe[a][b]=p; tot+=p;}}
+  let W=0,D=0,L=0;
+  for(let a=0;a<=8;a++)for(let b=0;b<=8;b++){pe[a][b]/=tot; if(a>b)W+=pe[a][b]; else if(a===b)D+=pe[a][b]; else L+=pe[a][b];}
+  return {pe,W,D,L};
 }
-function poiSample(l){ // Knuth
-  const L=Math.exp(-l); let k=0,p=1;
-  do{ k++; p*=Math.random(); }while(p>L);
-  return k-1;
-}
-// marcador más probable + prob. de victoria/empate/derrota (analítico)
-function topScore(rA,rB){
-  const [la,lb]=lambdas(rA,rB);
-  let best=-1,ba=0,bb=0,w=0,d=0,l=0;
-  for(let a=0;a<=8;a++)for(let b=0;b<=8;b++){
-    const pr=poiPMF(a,la)*poiPMF(b,lb);
-    if(a>b)w+=pr; else if(a===b)d+=pr; else l+=pr;
-    if(pr>best){best=pr;ba=a;bb=b;}
-  }
-  return {a:ba,b:bb,w,d,l};
+function topScore(rA,rB,nA,nB){ const [la,lb]=lambdas(rA,rB,nA,nB); const {pe,W,D,L}=dcGrid(la,lb);
+  let best=-1,ba=0,bb=0; for(let a=0;a<=8;a++)for(let b=0;b<=8;b++)if(pe[a][b]>best){best=pe[a][b];ba=a;bb=b;}
+  return {a:ba,b:bb,w:W,d:D,l:L}; }
+// PICK ÓPTIMO según el reglamento (+2 exacto / +1 signo): EV = P(exacto) + P(signo)
+function bestPick(rA,rB,nA,nB){ const [la,lb]=lambdas(rA,rB,nA,nB); const {pe,W,D,L}=dcGrid(la,lb);
+  let bestEV=-1,ba=1,bb=0,bpe=0;
+  for(let a=0;a<=8;a++)for(let b=0;b<=8;b++){const p=pe[a][b]; const sign=a>b?W:(a===b?D:L); const ev=p+sign; if(ev>bestEV){bestEV=ev;ba=a;bb=b;bpe=p;}}
+  return {a:ba,b:bb, ev:bestEV, pleno:bpe, W,D,L};
 }
 
 /* ---------- simulación de un grupo (una realización) ---------- */
@@ -246,7 +269,7 @@ function simGroup(teams,bias){
   const elo=i=> teams[i][0]==="España" ? teams[i][1]+bias : teams[i][1];
   const home=i=> teams[i][3]?HOME_BONUS:0;
   for(let i=0;i<n;i++)for(let j=i+1;j<n;j++){
-    const [la,lb]=lambdas(elo(i)+home(i)+FORM*gauss(), elo(j)+home(j)+FORM*gauss());
+    const [la,lb]=lambdas(elo(i)+home(i)+FORM*gauss(), elo(j)+home(j)+FORM*gauss(), teams[i][0], teams[j][0]);
     const ga=poiSample(la), gb=poiSample(lb);
     st[i].gf+=ga; st[i].ga+=gb; st[j].gf+=gb; st[j].ga+=ga;
     if(ga>gb) st[i].pts+=3; else if(gb>ga) st[j].pts+=3; else {st[i].pts++; st[j].pts++;}
@@ -286,7 +309,7 @@ function runMC(bias,N){
     let round=[]; for(let i=0;i<32;i+=2) round.push([Q[SEEDPOS[i]-1], Q[SEEDPOS[i+1]-1]]);
     for(const stg of ["r16","qf","sf","fin"]){
       const win=round.map(([x,y])=>{
-        const [lx,ly]=lambdas(elo(x)+FORM*gauss(), elo(y)+FORM*gauss());
+        const [lx,ly]=lambdas(elo(x)+FORM*gauss(), elo(y)+FORM*gauss(), x.t[0], y.t[0]);
         const gx=poiSample(lx), gy=poiSample(ly);
         if(gx>gy) return x;
         if(gy>gx) return y;
@@ -338,7 +361,31 @@ function run(){
 }
 
 function renderGroups(gpos,acc,N){
-  let h='<div class="gridG">';
+  // --- puntuación esperada de la porra recomendada ---
+  let evMatches=0, evPlenos=0;
+  for(const k of GKEYS){const T=GROUPS[k];
+    for(let i=0;i<4;i++)for(let j=i+1;j<4;j++){
+      const ea=(T[i][0]==="España"?T[i][1]+BIAS:T[i][1])+(T[i][3]?HOME_BONUS:0);
+      const eb=(T[j][0]==="España"?T[j][1]+BIAS:T[j][1])+(T[j][3]?HOME_BONUS:0);
+      const r=bestPick(ea,eb, T[i][0], T[j][0]); evMatches+=r.ev; evPlenos+=r.pleno;
+    }}
+  const byChamp=Object.entries(acc).map(([n,a])=>({n,...a})).sort((x,y)=>y.champ-x.champ);
+  const bySF=Object.entries(acc).map(([n,a])=>({n,...a})).sort((x,y)=>y.sf-x.sf);
+  const byFin=Object.entries(acc).map(([n,a])=>({n,...a})).sort((x,y)=>y.fin-x.fin);
+  const evSemis=bySF.slice(0,4).reduce((s,t)=>s+t.sf/N,0);          // +1 por semifinalista
+  const evFinal=byFin.slice(0,2).reduce((s,t)=>s+t.fin/N,0);        // +1 por finalista
+  const evChamp=2*byChamp[0].champ/N;                              // +2 campeón
+  const evTotal=evMatches+evSemis+evFinal+evChamp;
+  const fmt=x=>x.toFixed(1);
+  let h=`<div style="background:var(--panel);border:1px solid var(--gold);border-radius:14px;padding:18px 22px;margin-bottom:22px;display:flex;flex-wrap:wrap;gap:26px;align-items:center">
+    <div><div style="font-family:'Archivo Narrow';font-size:11px;letter-spacing:.14em;text-transform:uppercase;color:var(--muted)">Puntuación esperada de esta porra</div>
+    <div style="font-family:'Anton';font-size:40px;color:var(--gold);line-height:1">${fmt(evTotal)} <span style="font-size:18px;color:var(--muted)">/ 152 pts</span></div></div>
+    <div style="font-size:13px;color:#cdd8e1;line-height:1.7">
+    Grupos (72 part.): <b>${fmt(evMatches)}</b> pts · esperas clavar <b>≈${evPlenos.toFixed(0)} plenos</b> exactos<br>
+    Semifinalistas: <b>${fmt(evSemis)}</b> · Finalistas: <b>${fmt(evFinal)}</b> · Campeón: <b>${fmt(evChamp)}</b><br>
+    <span style="color:var(--muted)">Los plenos deciden el desempate — son tu verdadera ventaja.</span></div>
+  </div>`;
+  h+='<div class="gridG">';
   for(const k of GKEYS){
     const teams=GROUPS[k];
     const isES=teams.some(t=>t[0]==="España");
@@ -362,20 +409,21 @@ function renderGroups(gpos,acc,N){
         <td style="color:${r.adv>.5?'var(--green)':'var(--muted)'}">${pc(r.adv)}%</td>
         <td><span class="bar" style="width:${Math.max(2,r.adv*60)}px;background:${r.adv>.5?'var(--green)':'#566b7d'}"></span></td></tr>`;
     });
-    h+='</tbody></table><div class="matches"><div class="mh">Marcadores recomendados (los 6 partidos)</div>';
-    // los 6 partidos con marcador analítico
+    h+='</tbody></table><div class="matches"><div class="mh">Marcador óptimo · pts esperados · prob. de pleno</div>';
+    // los 6 partidos con el pick que MAXIMIZA puntos según el reglamento
     for(let i=0;i<4;i++)for(let j=i+1;j<4;j++){
       const A=teams[i],B=teams[j];
       const ea=(A[0]==="España"?A[1]+BIAS:A[1])+(A[3]?HOME_BONUS:0);
       const eb=(B[0]==="España"?B[1]+BIAS:B[1])+(B[3]?HOME_BONUS:0);
-      const r=topScore(ea,eb);
+      const r=bestPick(ea,eb, A[0], B[0]);
       const esM= (A[0]==="España"||B[0]==="España")?'es':'';
+      const coin = Math.max(r.W,r.D,r.L)<0.46;   // partido-trampa
       h+=`<div class="match">
         <div class="tA">${A[0]} ${A[2]}</div>
         <div class="score ${esM}">${r.a} – ${r.b}</div>
         <div class="tB">${B[2]} ${B[0]}</div>
-        <div class="wdl"><i class="w" style="flex:${r.w}"></i><i class="d" style="flex:${r.d}"></i><i class="ll" style="flex:${r.l}"></i></div>
-        <div class="wdltxt"><span>${pc(r.w)}% gana</span><span>${pc(r.d)}% empate</span><span>${pc(r.l)}% gana</span></div>
+        <div class="wdl"><i class="w" style="flex:${r.W}"></i><i class="d" style="flex:${r.D}"></i><i class="ll" style="flex:${r.L}"></i></div>
+        <div class="wdltxt"><span>${coin?'⚠️ moneda al aire':''}</span><span>${r.ev.toFixed(2)} pts esp. · pleno ${pc(r.pleno)}%</span></div>
       </div>`;
     }
     h+='</div></div>';
@@ -420,7 +468,7 @@ function renderOdds(acc,N){
 }
 
 function renderFoot(){
-  $("foot").innerHTML=`Modelo: Poisson sobre ratings Elo (eloratings.net, ancla ene-2026) · ${TOTAL_GOALS} goles/partido de media · ventaja de local +${HOME_BONUS} Elo para anfitriones · sesgo España +${BIAS} Elo · ${ITERS.toLocaleString('es')} iteraciones. Los marcadores son el resultado exacto más probable según el modelo; las probabilidades vienen de la simulación. La fase eliminatoria usa un cuadro re-sembrado por rendimiento+Elo (aproximación: los cruces reales no se conocen hasta acabar los grupos).`;
+  $("foot").innerHTML=`Modelo: Poisson sobre ratings Elo (eloratings.net, ancla ene-2026) · ${TOTAL_GOALS} goles/partido · local +${HOME_BONUS} Elo (anfitriones) · ruido de forma ±${FORM} Elo · sesgo España +${BIAS} Elo · ${ITERS.toLocaleString('es')} iteraciones. Cada marcador maximiza los puntos esperados según tu reglamento (+1 signo / +2 pleno). Probabilidades de pase y título vía simulación. La eliminatoria usa un cuadro re-sembrado por rendimiento+Elo (los cruces reales no se conocen hasta acabar los grupos).`;
 }
 
 /* MÉTODO */
@@ -431,25 +479,35 @@ $("sec-method").innerHTML=`
 <h3>Paso 1 · La fuerza de cada equipo (Elo)</h3>
 <p>El Elo es un número (ronda los 1.600–2.170 aquí) que mide la fuerza de una selección por sus resultados. España es la nº 1 del mundo en Elo (≈2.171), seguida de Argentina y Francia. Cuanto mayor es la diferencia de Elo, más favorito es uno.</p>
 
-<h3>Paso 2 · De Elo a goles esperados</h3>
-<p>Con la diferencia de Elo calculo la probabilidad de victoria con la fórmula clásica:</p>
-<p><code>P(gana A) = 1 / (1 + 10^((Elo_B − Elo_A)/400))</code></p>
-<p>Reparto los <code>2,7</code> goles medios de un partido según esa probabilidad. Ejemplo: si A tiene 75% de ganar, le tocan ≈2,0 goles esperados y a B ≈0,7. A ese número esperado lo llamamos <code>λ</code> (lambda).</p>
+<h3>Paso 2 · De Elo a goles esperados (Dixon-Coles ajustado a datos)</h3>
+<p>El Elo da la fuerza global, pero no dice si un equipo es <b>pólvora</b> o <b>cerrojo</b>. Por eso cada selección tiene dos números propios: su <b>ataque (α)</b> y su <b>defensa (β)</b>. En vez de ponerlos a mano, se han <b>ajustado por máxima verosimilitud sobre 123 partidos reales</b> recientes: el modelo busca los α/β que hacen más probables los marcadores que de verdad ocurrieron, <b>descontando la fuerza del rival</b> (meterle 4 a un débil no es lo mismo que metérselos a Francia) y <b>dando más peso a lo reciente</b> (vida media 8 meses). Los equipos con pocos partidos se anclan a su Elo para no dispararse.</p>
+<p>Los goles esperados de cada bando salen de combinar ataque propio y defensa rival:</p>
+<p><code>λ_A = μ · ataque_A · permeabilidad_B</code></p>
+<p>A ese número esperado lo llamamos <code>λ</code> (lambda). La media del modelo ronda los <code>2,6</code> goles por partido. Así, Turquía o Portugal (ofensivos) generan partidos más abiertos que Ecuador o Marruecos (defensivos), aunque tengan Elo parecido.</p>
 
 <h3>Paso 3 · El marcador (Poisson)</h3>
-<p>Los goles en fútbol siguen muy bien una <b>distribución de Poisson</b>: con un λ dado, sé la probabilidad de que un equipo marque 0, 1, 2, 3… goles. El "marcador recomendado" que ves es el <b>resultado exacto más probable</b> combinando ambos equipos.</p>
+<p>Los goles en fútbol siguen muy bien una <b>distribución de Poisson</b>: con un λ dado, sé la probabilidad de que un equipo marque 0, 1, 2, 3… goles. El marcador que ves no es el más probable a secas, sino el que <b>maximiza tus puntos</b> según el reglamento (ver abajo).</p>
 
 <h3>Paso 4 · Simular el torneo (Monte Carlo)</h3>
 <p>"Monte Carlo" = jugar el Mundial muchísimas veces con dados cargados según las probabilidades. En cada repetición sorteo los 72 partidos de grupos, ordeno cada grupo, saco los 8 mejores terceros y juego la eliminatoria. Tras miles de torneos, contar cuántas veces gana cada equipo me da su <b>probabilidad real</b> de pasar, llegar a la final o ganar.</p>
 
+<h3>Cómo elijo cada marcador (tu reglamento)</h3>
+<p>Puntúas <code>+1</code> si aciertas solo el signo (1-X-2) y <code>+2</code> si clavas el resultado exacto (pleno, no acumulable con el +1). Por tanto, los puntos esperados de marcar un resultado A-B son:</p>
+<p><code>EV = P(exacto A-B) + P(signo de A-B)</code></p>
+<p>El término del <b>signo</b> (≈0,45) pesa mucho más que el del exacto (≈0,13), así que el modelo elige primero el <b>desenlace más probable</b> y, dentro de él, el marcador más típico. Por eso casi nunca verás un empate marcado, salvo en partidos 50-50 reales. Cada partido muestra sus <b>puntos esperados</b> y su <b>probabilidad de pleno</b>.</p>
+
+<h3>Dónde se gana la porra</h3>
+<p>Hay <b>144 puntos</b> en los 72 partidos de grupos y solo <b>8</b> en los bonus (4 semifinalistas + 2 finalistas + 2 campeón). La porra se decide en los grupos, no en el campeón. Y como el <b>desempate es por número de plenos</b>, los resultados exactos son tu verdadera ventaja: casi todos acertarán los signos fáciles.</p>
+
 <h3>El sesgo a España</h3>
 <p>El deslizador suma puntos de Elo a España en todos sus partidos. <code>+50</code> es un empujón realista (la haría aún más favorita sin romper el modelo). Ponlo a <code>0</code> si quieres la versión puramente objetiva.</p>
 
-<div class="warn"><b>Tres avisos honestos antes de rellenar tu porra:</b>
+<div class="warn"><b>Avisos honestos antes de rellenar tu porra:</b>
 <ul style="margin-top:8px">
-<li><b>El resultado "más probable" casi siempre es corto</b> (1-0, 1-1, 2-1), aunque haya un favorito claro. Es lo normal en fútbol: un 4-0 es menos probable que un 2-0 aunque ganes seguro.</li>
-<li><b>Acertar cada partido por separado no es lo mismo que acertar el cuadro entero.</b> Y en una porra a veces interesa <b>diferenciarte</b> (arriesgar en 2-3 resultados) para ganar el bote, no clavar lo que pondrá todo el mundo.</li>
-<li><b>Los cruces de eliminatoria reales no se conocen</b> hasta que acaban los grupos, así que esa parte es orientativa. Úsala para elegir campeón y finalistas, no para clavar octavos.</li>
+<li><b>No fuerces sorpresas en los partidos.</b> Un signo fallado = 0 puntos (pierdes el +1 y el +2). Habrá batacazos, pero no sabes cuáles: apostar a uno concreto es, de media, perder puntos.</li>
+<li><b>El split SF1/SF2 da igual.</b> Cada semifinalista acertado suma +1 estés donde estés; clavar la pareja exacta da +2 = lo mismo. Solo importa acertar qué 4 equipos llegan.</li>
+<li><b>Para diferenciarte y ganar el bote</b>, el único sitio donde arriesgar es un semifinalista-sorpresa (Colombia, Marruecos…). El campeón, déjalo en el favorito.</li>
+<li><b>Los cruces de eliminatoria reales no se conocen</b> hasta acabar los grupos; esa parte es orientativa.</li>
 </ul></div>
 `;
 
